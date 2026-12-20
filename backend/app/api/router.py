@@ -1,46 +1,39 @@
-"""BioCompute API router and endpoints."""
+"""BioCompute API router and domain endpoints."""
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import re
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
-import jwt
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.auth_routes import router as auth_router
+from app.api.deps import get_current_user, get_optional_user
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import create_access_token, decode_access_token, hash_password, verify_password
 from app.engine.bio_engine import execute_pipeline, run_qc, sha256_file
 from app.models import BioDataset, PipelineRun, User
-from app.schemas import CompareIn, DatasetOut, RunCreate, RunOut, TokenOut, UserLogin, UserOut, UserRegister
+from app.schemas import CompareIn, CompareOut, DatasetOut, RunCreate, RunOut
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 
 router = APIRouter()
-bearer = HTTPBearer(auto_error=False)
+router.include_router(auth_router)
 
 
-async def get_current_user(
-    creds: HTTPAuthorizationCredentials | None = Depends(bearer),
-    db: AsyncSession = Depends(get_db),
-) -> User:
-    if creds is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
-    try:
-        uid = decode_access_token(creds.credentials).get("sub")
-        if not uid:
-            raise ValueError("Missing subject")
-    except (jwt.PyJWTError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token.") from exc
-    user = (await db.execute(select(User).where(User.id == uid))).scalar_one_or_none()
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found.")
-    return user
+def _csv_cell(val: Any) -> str:
+    s = str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{s}"
+    return s
 
 
 @router.get("/health")
@@ -49,35 +42,28 @@ async def health(db: AsyncSession = Depends(get_db)) -> dict[str, str]:
     return {"status": "ok", "engine": "biopython+polars"}
 
 
-@router.post("/auth/register", response_model=TokenOut, status_code=status.HTTP_201_CREATED)
-async def register(payload: UserRegister, db: AsyncSession = Depends(get_db)) -> TokenOut:
-    email = payload.email.strip().lower()
-    if (await db.execute(select(User).where(User.email == email))).scalar_one_or_none():
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered.")
-    user = User(email=email, full_name=payload.full_name.strip(), hashed_password=hash_password(payload.password))
-    db.add(user)
-    await db.commit()
-    await db.refresh(user)
-    return TokenOut(access_token=create_access_token(user.id, user.role, user.email), user=UserOut.model_validate(user))
-
-
-@router.post("/auth/login", response_model=TokenOut)
-async def login(payload: UserLogin, db: AsyncSession = Depends(get_db)) -> TokenOut:
-    user = (await db.execute(select(User).where(User.email == payload.email.strip().lower()))).scalar_one_or_none()
-    if user is None or not verify_password(payload.password, user.hashed_password):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials.")
-    return TokenOut(access_token=create_access_token(user.id, user.role, user.email), user=UserOut.model_validate(user))
-
-
-@router.get("/auth/me", response_model=UserOut)
-async def me(user: User = Depends(get_current_user)) -> UserOut:
-    return UserOut.model_validate(user)
-
-
 @router.get("/datasets", response_model=list[DatasetOut])
-async def list_datasets(db: AsyncSession = Depends(get_db)) -> list[DatasetOut]:
-    rows = (await db.execute(select(BioDataset).order_by(BioDataset.created_at.desc()))).scalars().all()
+async def list_datasets(
+    user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[DatasetOut]:
+    cond = BioDataset.owner_id.is_(None)
+    if user is not None:
+        cond = or_(BioDataset.owner_id.is_(None), BioDataset.owner_id == user.id)
+    rows = (await db.execute(select(BioDataset).where(cond).order_by(BioDataset.created_at.desc()))).scalars().all()
     return [DatasetOut.model_validate(r) for r in rows]
+
+
+@router.get("/datasets/{dataset_id}", response_model=DatasetOut)
+async def get_dataset(
+    dataset_id: str,
+    user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+) -> DatasetOut:
+    ds = (await db.execute(select(BioDataset).where(BioDataset.id == dataset_id))).scalar_one_or_none()
+    if ds is None or (ds.owner_id is not None and (user is None or ds.owner_id != user.id)):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found.")
+    return DatasetOut.model_validate(ds)
 
 
 @router.post("/datasets/upload", response_model=DatasetOut, status_code=status.HTTP_201_CREATED)
@@ -91,10 +77,13 @@ async def upload_dataset(
     ext = Path(file.filename or "data.fasta").suffix.lower()
     if ext not in {".fasta", ".fa", ".csv"}:
         raise HTTPException(status_code=400, detail="Only .fasta, .fa, or .csv files are supported.")
-    content = await file.read()
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    slug = f"{re.sub(r'[^a-z0-9-]+', '-', name.lower()).strip('-')[:40]}-{uuid.uuid4().hex[:6]}"
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds 10 MB limit.")
+    slug_base = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:40] or "dataset"
+    slug = f"{slug_base}-{uuid.uuid4().hex[:6]}"
     target = get_settings().data_dir / "datasets" / f"{slug}{ext}"
     target.write_bytes(content)
     assay = "fasta" if ext in {".fasta", ".fa"} else "expression_csv"
@@ -119,13 +108,24 @@ async def list_runs(user: User = Depends(get_current_user), db: AsyncSession = D
     return [RunOut.model_validate(r) for r in rows]
 
 
+@router.get("/runs/{run_id}", response_model=RunOut)
+async def get_run(run_id: str, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> RunOut:
+    run = (await db.execute(select(PipelineRun).where(PipelineRun.id == run_id, PipelineRun.owner_id == user.id))).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return RunOut.model_validate(run)
+
+
 @router.post("/runs", response_model=RunOut, status_code=status.HTTP_201_CREATED)
 async def create_run(payload: RunCreate, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> RunOut:
     ds = (await db.execute(select(BioDataset).where(BioDataset.id == payload.dataset_id))).scalar_one_or_none()
-    if ds is None:
+    if ds is None or (ds.owner_id is not None and ds.owner_id != user.id):
         raise HTTPException(status_code=404, detail="Dataset not found.")
     t0 = time.perf_counter()
-    metrics, results = execute_pipeline(Path(ds.file_path), ds.assay_type, payload.pipeline_name, payload.params)
+    try:
+        metrics, results = execute_pipeline(Path(ds.file_path), ds.assay_type, payload.pipeline_name, payload.params)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     prov = hashlib.sha256(json.dumps({"ds": ds.sha256_hash, "pipe": payload.pipeline_name, "params": payload.params}, sort_keys=True).encode()).hexdigest()
     run = PipelineRun(
         dataset_id=ds.id, owner_id=user.id, pipeline_name=payload.pipeline_name,
@@ -139,19 +139,51 @@ async def create_run(payload: RunCreate, user: User = Depends(get_current_user),
 
 
 @router.get("/runs/{run_id}/export")
-async def export_run(run_id: str, format: str = Query("json", pattern="^(json|csv)$"), user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> Response:
+async def export_run(run_id: str, fmt: str = Query("json", alias="format", pattern="^(json|csv)$"), user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> Response:
     run = (await db.execute(select(PipelineRun).where(PipelineRun.id == run_id, PipelineRun.owner_id == user.id))).scalar_one_or_none()
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found.")
-    if format == "json":
-        return Response(content=RunOut.model_validate(run).model_dump_json(indent=2), media_type="application/json")
-    lines = ["metric,value"] + [f"{k},{v}" for k, v in run.metrics_json.items()]
-    return Response(content="\n".join(lines), media_type="text/csv")
+    if fmt == "json":
+        return Response(
+            content=RunOut.model_validate(run).model_dump_json(indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="biocompute-{run_id[:8]}.json"'},
+        )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["metric", "value"])
+    for k, v in run.metrics_json.items():
+        writer.writerow([_csv_cell(k), _csv_cell(v)])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="biocompute-{run_id[:8]}.csv"'},
+    )
 
 
-@router.post("/compare")
-async def compare_runs(payload: CompareIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> dict:
-    runs = (await db.execute(select(PipelineRun).where(PipelineRun.id.in_(payload.run_ids), PipelineRun.owner_id == user.id))).scalars().all()
+@router.post("/compare", response_model=CompareOut)
+async def compare_runs(payload: CompareIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> CompareOut:
+    unique_ids = list(dict.fromkeys(payload.run_ids))
+    if len(unique_ids) < 2:
+        raise HTTPException(status_code=400, detail="Select at least 2 distinct runs to compare.")
+    runs = (await db.execute(select(PipelineRun).where(PipelineRun.id.in_(unique_ids), PipelineRun.owner_id == user.id))).scalars().all()
     if len(runs) < 2:
         raise HTTPException(status_code=400, detail="Select at least 2 completed runs owned by you.")
-    return {"runs": [RunOut.model_validate(r) for r in runs]}
+    run_map = {r.id: r for r in runs}
+    ordered = [run_map[rid] for rid in unique_ids if rid in run_map]
+    metric_keys = sorted({k for r in ordered for k in r.metrics_json.keys()})
+    comparison: dict[str, dict[str, Any]] = {}
+    for key in metric_keys:
+        vals = [r.metrics_json.get(key) for r in ordered]
+        nums = [float(v) for v in vals if isinstance(v, (int, float))]
+        base = ordered[0].metrics_json.get(key)
+        deltas = [round(float(v) - float(base), 4) if isinstance(v, (int, float)) and isinstance(base, (int, float)) else None for v in vals]
+        comparison[key] = {"values": vals, "deltas_vs_first": deltas, "min": min(nums) if nums else None, "max": max(nums) if nums else None}
+    prov_diff = {
+        "same_dataset": len({r.dataset_id for r in ordered}) == 1,
+        "same_pipeline": len({r.pipeline_name for r in ordered}) == 1,
+        "same_provenance_hash": len({r.provenance_hash for r in ordered}) == 1,
+        "provenance_hashes": [r.provenance_hash for r in ordered],
+        "param_keys_differing": sorted({k for r in ordered for k in r.params_json.keys() if len({json.dumps(x.params_json.get(k), sort_keys=True) for x in ordered}) > 1}),
+    }
+    return CompareOut(runs=[RunOut.model_validate(r) for r in ordered], metrics_comparison=comparison, provenance_diff=prov_diff)

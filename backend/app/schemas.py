@@ -3,13 +3,21 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class UserRegister(BaseModel):
     email: str = Field(min_length=5, max_length=255)
     password: str = Field(min_length=8, max_length=128)
     full_name: str = Field(min_length=2, max_length=120)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email_format(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if "@" not in cleaned or "." not in cleaned.split("@")[-1]:
+            raise ValueError("Invalid email address.")
+        return cleaned
 
 
 class UserLogin(BaseModel):
@@ -45,7 +53,7 @@ class DatasetOut(BaseModel):
 
 
 class RunCreate(BaseModel):
-    dataset_id: str
+    dataset_id: str = Field(min_length=1, max_length=64)
     pipeline_name: Literal["gc_kmer_profile", "orf_translation", "differential_expression"] = "gc_kmer_profile"
     params: dict[str, Any] = Field(default_factory=dict)
 
@@ -67,3 +75,9 @@ class RunOut(BaseModel):
 
 class CompareIn(BaseModel):
     run_ids: list[str] = Field(min_length=2, max_length=4)
+
+
+class CompareOut(BaseModel):
+    runs: list[RunOut]
+    metrics_comparison: dict[str, dict[str, Any]]
+    provenance_diff: dict[str, Any]
