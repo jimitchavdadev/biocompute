@@ -1,0 +1,1 @@
+{"root":["./src/main.ts","./src/api/client.ts","./src/test/App.test.ts","./src/test/setup.ts","./src/types/bio.ts","./src/App.vue","./src/components/AuthCard.vue","./src/components/PipelineWorkbench.vue"],"version":"5.9.3"}
