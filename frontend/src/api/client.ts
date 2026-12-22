@@ -1,4 +1,4 @@
-import type { BioDataset, BioUser, PipelineRun } from "../types/bio";
+import type { BioDataset, BioUser, CompareResponse, PipelineRun } from "../types/bio";
 
 const TOKEN_KEY = "biocompute_token";
 
@@ -21,7 +21,8 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`/api/v1${path}`, { ...init, headers });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err?.detail ?? `Request failed (${res.status})`);
+    const detail = Array.isArray(err?.detail) ? err.detail.map((d: { msg?: string }) => d.msg).join("; ") : err?.detail;
+    throw new Error(detail ?? `Request failed (${res.status})`);
   }
   return res.json() as Promise<T>;
 }
@@ -33,9 +34,11 @@ export const bioApi = {
     req<{ access_token: string; user: BioUser }>("/auth/register", { method: "POST", body: JSON.stringify({ email, password, full_name }) }),
   me: () => req<BioUser>("/auth/me"),
   listDatasets: () => req<BioDataset[]>("/datasets"),
+  getDataset: (id: string) => req<BioDataset>(`/datasets/${id}`),
   uploadDataset: (fd: FormData) => req<BioDataset>("/datasets/upload", { method: "POST", body: fd }),
   listRuns: () => req<PipelineRun[]>("/runs"),
+  getRun: (id: string) => req<PipelineRun>(`/runs/${id}`),
   createRun: (dataset_id: string, pipeline_name: string, params: Record<string, unknown>) =>
     req<PipelineRun>("/runs", { method: "POST", body: JSON.stringify({ dataset_id, pipeline_name, params }) }),
-  compareRuns: (run_ids: string[]) => req<{ runs: PipelineRun[] }>("/compare", { method: "POST", body: JSON.stringify({ run_ids }) }),
+  compareRuns: (run_ids: string[]) => req<CompareResponse>("/compare", { method: "POST", body: JSON.stringify({ run_ids }) }),
 };

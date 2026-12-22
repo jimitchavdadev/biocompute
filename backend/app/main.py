@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
@@ -44,7 +45,7 @@ async def seed_workspace() -> None:
             await db.refresh(user)
         if not (await db.execute(select(PipelineRun).where(PipelineRun.owner_id == user.id))).scalars().first():
             for ds, pipe in [(seeded_ds[0], "gc_kmer_profile"), (seeded_ds[1], "differential_expression")]:
-                metrics, results = execute_pipeline(spec_path := __import__("pathlib").Path(ds.file_path), ds.assay_type, pipe, {})
+                metrics, results = execute_pipeline(Path(ds.file_path), ds.assay_type, pipe, {})
                 db.add(PipelineRun(
                     dataset_id=ds.id, owner_id=user.id, pipeline_name=pipe, params_json={},
                     metrics_json=metrics, results_json=results, provenance_hash=ds.sha256_hash, status="completed", duration_ms=15,

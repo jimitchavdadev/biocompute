@@ -28,3 +28,22 @@ export interface PipelineRun {
   duration_ms: number;
   created_at: string;
 }
+
+export interface CompareMetricRow {
+  values: (number | string | null)[];
+  deltas_vs_first: (number | null)[];
+  min: number | null;
+  max: number | null;
+}
+
+export interface CompareResponse {
+  runs: PipelineRun[];
+  metrics_comparison: Record<string, CompareMetricRow>;
+  provenance_diff: {
+    same_dataset: boolean;
+    same_pipeline: boolean;
+    same_provenance_hash: boolean;
+    provenance_hashes: string[];
+    param_keys_differing: string[];
+  };
+}
